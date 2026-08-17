@@ -14,6 +14,17 @@ Use the wrapper when you want an OpenRouter model:
 openrouter launch codex --yolo
 ```
 
+### Live CLI
+
+The wrapper opens an interactive profile menu before starting Codex:
+
+![OpenRouter Codex wrapper CLI](docs/assets/openrouter-cli.png)
+
+After pressing Enter, it launches the real Codex TUI with the selected
+OpenRouter model and provider:
+
+![Codex TUI running through OpenRouter](docs/assets/codex-tui.png)
+
 ## Install on another machine
 
 This command performs a preflight first:
