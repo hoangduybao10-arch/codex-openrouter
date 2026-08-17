@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""A small interactive profile manager for running Codex through OpenRouter."""
+
+from __future__ import annotations
+
+import getpass
+import http.server
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+
+APP_DIR = Path(os.environ.get("OPENROUTER_CODEX_HOME", Path.home() / ".config" / "openrouter-codex"))
+STATE_FILE = APP_DIR / "state.json"
+KEYCHAIN_SERVICE = "openrouter-codex-api-key"
+PROFILE_NAME = "openrouter-managed"
+DEFAULT_MODEL = "deepseek/deepseek-v4-flash-0731"
+
+
+class UI:
+    enabled = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+    reset = "\033[0m"
+    bold = "\033[1m"
+    cyan = "\033[36m"
+    blue = "\033[34m"
+    green = "\033[32m"
+    yellow = "\033[33m"
+    red = "\033[31m"
+    dim = "\033[2m"
+
+    @classmethod
+    def paint(cls, text: str, *styles: str) -> str:
+        if not cls.enabled:
+            return text
+        return "".join(styles) + text + cls.reset
+
+
+def die(message: str, code: int = 1) -> None:
+    print(UI.paint(f"✗ {message}", UI.red), file=sys.stderr)
+    raise SystemExit(code)
+
+
+def default_state() -> dict:
+    return {
+        "version": 2,
+        "profiles": [{"model": DEFAULT_MODEL, "provider": None}],
+        "selected": 0,
+    }
+
+
+def clean_provider(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if any(ord(character) < 32 or ord(character) == 127 for character in value):
+        return None
+    if not value or value.lower() in {"auto", "openrouter"}:
+        return None
+    # Old versions allowed a ChatGPT marker here. `openrouter` always means
+    # OpenRouter; plain `codex` remains the ChatGPT command.
+    if value.lower() in {"chatgpt", "openai"}:
+        return None
+    return value
+
+
+def selected_profile(state: dict) -> dict:
+    return state["profiles"][state["selected"]]
+
+
+def load_state() -> dict:
+    if not STATE_FILE.exists():
+        return default_state()
+    try:
+        raw = json.loads(STATE_FILE.read_text())
+    except Exception as exc:
+        die(f"Could not read {STATE_FILE}: {exc}")
+
+    profiles = []
+    if isinstance(raw, dict) and isinstance(raw.get("profiles"), list):
+        for item in raw["profiles"]:
+            if not isinstance(item, dict):
+                continue
+            model = item.get("model")
+            if isinstance(model, str) and model.strip():
+                profiles.append({"model": model.strip(), "provider": clean_provider(item.get("provider"))})
+    elif isinstance(raw, dict):
+        # Migrate the earlier wrapper format: models were stored separately
+        # from one active provider endpoint.
+        old_models = raw.get("models", [])
+        if not isinstance(old_models, list):
+            old_models = []
+        active_model = raw.get("model")
+        old_endpoint = clean_provider(raw.get("provider_endpoint"))
+        for model in old_models:
+            if isinstance(model, str) and model.strip():
+                profiles.append({
+                    "model": model.strip(),
+                    "provider": old_endpoint if model.strip() == active_model else None,
+                })
+        if isinstance(active_model, str) and active_model.strip() and not any(
+            item["model"] == active_model.strip() and item["provider"] == old_endpoint for item in profiles
+        ):
+            profiles.append({"model": active_model.strip(), "provider": old_endpoint})
+
+    if not profiles:
+        profiles = default_state()["profiles"]
+
+    selected = raw.get("selected", 0) if isinstance(raw, dict) else 0
+    try:
+        selected = int(selected)
+    except (TypeError, ValueError):
+        selected = 0
+    selected = max(0, min(selected, len(profiles) - 1))
+    return {"version": 2, "profiles": profiles, "selected": selected}
+
+
+def save_state(state: dict) -> None:
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": 2,
+        "profiles": state["profiles"],
+        "selected": state["selected"],
+    }
+    fd, temp_name = tempfile.mkstemp(prefix="state.", dir=APP_DIR)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.chmod(temp_name, 0o600)
+        os.replace(temp_name, STATE_FILE)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
+def account_name() -> str:
+    return os.environ.get("USER") or getpass.getuser()
+
+
+def security_command(*args: str) -> subprocess.CompletedProcess[str]:
+    security = shutil.which("security")
+    if not security:
+        die("macOS Keychain (`security`) is unavailable; export OPENROUTER_API_KEY instead.")
+    return subprocess.run([security, *args], text=True, capture_output=True)
+
+
+def keychain_get() -> str | None:
+    result = security_command("find-generic-password", "-a", account_name(), "-s", KEYCHAIN_SERVICE, "-w")
+    if result.returncode != 0:
+        return None
+    value = result.stdout.strip()
+    return value or None
+
+
+def keychain_set(value: str) -> None:
+    result = security_command(
+        "add-generic-password", "-a", account_name(), "-s", KEYCHAIN_SERVICE, "-U", "-w", value
+    )
+    if result.returncode != 0:
+        die(result.stderr.strip() or "Could not save the API key to Keychain")
+
+
+def keychain_clear() -> None:
+    result = security_command("delete-generic-password", "-a", account_name(), "-s", KEYCHAIN_SERVICE)
+    if result.returncode != 0 and "could not be found" not in result.stderr.lower():
+        die(result.stderr.strip() or "Could not delete the API key from Keychain")
+
+
+def api_key() -> str | None:
+    return os.environ.get("OPENROUTER_API_KEY") or keychain_get()
+
+
+def api_status() -> str:
+    if os.environ.get("OPENROUTER_API_KEY"):
+        return "environment"
+    if keychain_get():
+        return "macOS Keychain"
+    return "not configured"
+
+
+def api_configure() -> None:
+    print(UI.paint("\nSwap OpenRouter API Key", UI.bold, UI.cyan))
+    value = getpass.getpass("API key (hidden): ").strip()
+    if not value:
+        die("API key cannot be empty")
+    keychain_set(value)
+    print(UI.paint("✓ API key saved to macOS Keychain.", UI.green))
+
+
+def provider_label(provider: str | None) -> str:
+    return provider or "auto"
+
+
+def profile_label(profile: dict) -> str:
+    return f"{profile['model']}[{provider_label(profile['provider'])}]"
+
+
+def colored_profile_label(profile: dict) -> str:
+    return (
+        f"{profile['model']}"
+        f"{UI.paint('[', UI.cyan)}"
+        f"{UI.paint(provider_label(profile['provider']), UI.yellow)}"
+        f"{UI.paint(']', UI.cyan)}"
+    )
+
+
+def draw_header(state: dict) -> None:
+    profile = selected_profile(state)
+    width = min(max(shutil.get_terminal_size((80, 20)).columns, 50), 100)
+    title = " OpenRouter Codex "
+    line = "─" * max(0, width - len(title) - 2)
+    print(UI.paint(f"╭{title}{line}╮", UI.bold, UI.cyan))
+    print(f"│ {UI.paint('Model', UI.bold)}    : {UI.paint(profile['model'], UI.green)}")
+    print(f"│ {UI.paint('Provider', UI.bold)} : {UI.paint(provider_label(profile['provider']), UI.yellow)}")
+    key_status = api_status()
+    print(f"│ {UI.paint('API key', UI.bold)}  : {UI.paint(key_status, UI.green if key_status != 'not configured' else UI.red)}")
+    print(UI.paint(f"╰{'─' * (width - 1)}╯", UI.bold, UI.cyan))
+
+
+def choose_provider() -> str | None:
+    print(UI.paint("\nChoose your provider:", UI.bold, UI.blue))
+    answer = input(UI.paint("Provider [Enter = Auto]: ", UI.dim)).strip()
+    return clean_provider(answer)
+
+
+def add_profile(state: dict, args: list[str] | None = None) -> None:
+    args = args or []
+    print(UI.paint("\nAdd Model", UI.bold, UI.blue))
+    model = args[0] if args else input("Model: ").strip()
+    if not model or any(ch.isspace() for ch in model):
+        die("Invalid model ID")
+    provider = clean_provider(args[1]) if len(args) > 1 else choose_provider()
+    profile = {"model": model, "provider": provider}
+    for index, existing in enumerate(state["profiles"]):
+        if existing == profile:
+            state["selected"] = index
+            save_state(state)
+            print(UI.paint(f"✓ Profile already selected: {profile_label(profile)}", UI.green))
+            return
+    state["profiles"].append(profile)
+    state["selected"] = len(state["profiles"]) - 1
+    save_state(state)
+    print(UI.paint(f"✓ Added: {profile_label(profile)}", UI.green))
+
+
+def change_model(state: dict) -> None:
+    print(UI.paint("\nChoose Your Model", UI.bold, UI.blue))
+    for index, profile in enumerate(state["profiles"], 1):
+        marker = UI.paint(" ●", UI.green) if index - 1 == state["selected"] else ""
+        print(f"  {UI.paint(str(index), UI.bold, UI.cyan)}. {colored_profile_label(profile)}{marker}")
+    answer = input("Model number [Enter = keep current]: ").strip()
+    if not answer:
+        return
+    try:
+        selected = int(answer) - 1
+        state["profiles"][selected]
+    except (ValueError, IndexError):
+        die("Invalid model selection")
+    state["selected"] = selected
+    save_state(state)
+    print(UI.paint(f"✓ Selected: {profile_label(selected_profile(state))}", UI.green))
+
+
+def delete_model(state: dict) -> None:
+    if len(state["profiles"]) == 1:
+        print(UI.paint("\nOnly one model profile exists; it cannot be deleted.", UI.yellow))
+        return
+    print(UI.paint("\nDelete Model", UI.bold, UI.blue))
+    for index, profile in enumerate(state["profiles"], 1):
+        print(f"  {UI.paint(str(index), UI.bold, UI.cyan)}. {colored_profile_label(profile)}")
+    answer = input("Model number [Enter = cancel]: ").strip()
+    if not answer:
+        return
+    try:
+        delete_index = int(answer) - 1
+        profile = state["profiles"][delete_index]
+    except (ValueError, IndexError):
+        die("Invalid model selection")
+    confirm = input(f"Delete {profile_label(profile)}? [y/N]: ").strip().lower()
+    if confirm not in {"y", "yes"}:
+        print("Delete cancelled.")
+        return
+    state["profiles"].pop(delete_index)
+    if state["selected"] >= len(state["profiles"]):
+        state["selected"] = len(state["profiles"]) - 1
+    elif delete_index < state["selected"]:
+        state["selected"] -= 1
+    save_state(state)
+    print(UI.paint(f"✓ Deleted: {profile_label(profile)}", UI.green))
+
+
+def list_profiles() -> None:
+    state = load_state()
+    save_state(state)
+    print(UI.paint("Profiles:", UI.bold, UI.cyan))
+    for index, profile in enumerate(state["profiles"], 1):
+        marker = "  (current)" if index - 1 == state["selected"] else ""
+        print(f"  {index}. {colored_profile_label(profile)}{marker}")
+
+
+def toml_string(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def write_profile(state: dict, base_url: str) -> Path:
+    codex_home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+    codex_home.mkdir(parents=True, exist_ok=True)
+    profile_path = codex_home / f"{PROFILE_NAME}.config.toml"
+    profile = selected_profile(state)
+    text = (
+        f"model = {toml_string(profile['model'])}\n"
+        # Codex needs an explicit local value so its UI does not inherit the
+        # user's global xhigh setting. The proxy strips this from the wire
+        # request, so OpenRouter still applies each model's own default.
+        'model_reasoning_effort = "high"\n'
+        'model_provider = "openrouter"\n\n'
+        "[model_providers.openrouter]\n"
+        'name = "OpenRouter"\n'
+        f"base_url = {toml_string(base_url)}\n"
+        'env_key = "OPENROUTER_API_KEY"\n'
+        'wire_api = "responses"\n'
+    )
+    fd, temp_name = tempfile.mkstemp(prefix=f"{PROFILE_NAME}.", dir=codex_home)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text)
+        os.chmod(temp_name, 0o600)
+        os.replace(temp_name, profile_path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+    return profile_path
+
+
+def start_provider_proxy(provider_endpoint: str | None):
+    """Apply OpenRouter routing while preserving the model's default reasoning."""
+
+    class ProxyHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, _format: str, *_args) -> None:
+            return
+
+        def proxy(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            if self.command == "POST" and self.path.rstrip("/").endswith("/responses"):
+                try:
+                    payload = json.loads(body)
+                    if isinstance(payload, dict):
+                        # Let OpenRouter choose the model's own default effort.
+                        # This avoids leaking Codex's global model_reasoning_effort
+                        # (for example xhigh) into unrelated OpenRouter models.
+                        payload.pop("reasoning", None)
+                        payload.pop("reasoning_effort", None)
+                        if provider_endpoint:
+                            provider = payload.get("provider")
+                            if not isinstance(provider, dict):
+                                provider = {}
+                            provider["order"] = [provider_endpoint]
+                            # `order` expresses preference; `only` makes the
+                            # selected OpenRouter endpoint an allow-list.
+                            # Keep both so strict pinning works consistently
+                            # across Chat Completions and Responses routing.
+                            provider["only"] = [provider_endpoint]
+                            provider["allow_fallbacks"] = False
+                            payload["provider"] = provider
+                        body = json.dumps(payload, separators=(",", ":")).encode()
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self.send_error(400, "Codex request is not valid JSON")
+                    return
+
+            request = urllib.request.Request(
+                "https://openrouter.ai" + self.path,
+                data=body,
+                method=self.command,
+                headers={
+                    key: value
+                    for key, value in self.headers.items()
+                    if key.lower() not in {"host", "content-length", "connection", "accept-encoding"}
+                },
+            )
+            request.add_header("Accept-Encoding", "identity")
+            try:
+                upstream = urllib.request.urlopen(request, timeout=None)
+            except urllib.error.HTTPError as error:
+                self.send_response(error.code)
+                self.send_header("Content-Type", error.headers.get("Content-Type", "application/json"))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(error.read())
+                return
+            except urllib.error.URLError as error:
+                self.send_error(502, f"OpenRouter upstream error: {error.reason}")
+                return
+
+            with upstream:
+                self.send_response(upstream.status)
+                for key, value in upstream.headers.items():
+                    if key.lower() not in {"content-length", "transfer-encoding", "connection", "content-encoding"}:
+                        self.send_header(key, value)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                while True:
+                    chunk = upstream.read(64 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+
+        def do_POST(self) -> None:
+            self.proxy()
+
+        def do_GET(self) -> None:
+            self.proxy()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_port}/api/v1"
+
+
+def translate_codex_args(args: list[str]) -> list[str]:
+    # Every other Codex argument is passed through unchanged.
+    return [
+        "--dangerously-bypass-approvals-and-sandbox" if arg == "--yolo" else arg
+        for arg in args
+    ]
+
+
+def launch_codex(codex_args: list[str]) -> None:
+    state = load_state()
+    key = api_key()
+    if not key:
+        print(UI.paint("\nNo OpenRouter API key is configured.", UI.yellow))
+        api_configure()
+        key = api_key()
+    if not key:
+        die("Could not load the OpenRouter API key")
+
+    codex = shutil.which("codex")
+    if not codex:
+        die("Could not find codex in PATH")
+
+    env = os.environ.copy()
+    env["OPENROUTER_API_KEY"] = key
+    provider = selected_profile(state)["provider"]
+    proxy, base_url = start_provider_proxy(provider)
+    write_profile(state, base_url)
+
+    command = [codex, "--profile", PROFILE_NAME, *translate_codex_args(codex_args)]
+    print(UI.paint(f"\nLaunching {profile_label(selected_profile(state))}", UI.dim))
+    try:
+        return_code = subprocess.call(command, env=env)
+    finally:
+        if proxy is not None:
+            proxy.shutdown()
+            proxy.server_close()
+    raise SystemExit(return_code)
+
+
+def interactive_config() -> bool:
+    while True:
+        state = load_state()
+        print()
+        draw_header(state)
+        items = [("1", "Change Model"), ("2", "Add Model"), ("3", "Delete Model"), ("4", "Swap API Key"), ("Enter", "Launch Codex")]
+        width = max(len(key) + 6 + len(description) for key, description in items) + 2
+        print(UI.paint(f"╭{'─' * width}╮", UI.bold, UI.cyan))
+        for key, description in items:
+            padding = " " * (6 - len(key))
+            color = UI.green if key == "Enter" else UI.cyan
+            line = f" {UI.paint(key, UI.bold, color)}{padding}{description}"
+            raw_line = f" {key}{padding}{description}"
+            print(f"│{line}{' ' * (width - len(raw_line))}│")
+        print(UI.paint(f"╰{'─' * width}╯", UI.bold, UI.cyan))
+        answer = input(UI.paint("Select: ", UI.bold)).strip().lower()
+        if not answer:
+            return True
+        if answer == "1":
+            change_model(state)
+        elif answer == "2":
+            add_profile(state)
+        elif answer == "3":
+            delete_model(state)
+        elif answer == "4":
+            api_configure()
+        else:
+            print(UI.paint("Invalid selection.", UI.yellow))
+
+
+def help_text() -> None:
+    print(
+        """Usage:
+  openrouter launch codex [Codex flags...]  Open the menu, then run Codex
+  openrouter /model add [MODEL] [PROVIDER] Add a model/provider profile
+  openrouter /model config                 Choose the current profile
+  openrouter /model list                   List profiles
+  openrouter /api                          Swap the OpenRouter API key
+  openrouter /api status                   Check the API key
+  openrouter /api clear                    Delete the API key from Keychain
+
+In Add Model:
+  Enter at Choose Your Provider = auto route
+  Enter a provider endpoint such as gmicloud/fp8 to pin it
+
+Codex flags are passed through unchanged; --yolo aliases
+--dangerously-bypass-approvals-and-sandbox.
+"""
+    )
+
+
+def normalize_slash(args: list[str]) -> list[str]:
+    if args and args[0].startswith("/") and args[0][1:] in {"api", "model"}:
+        return [args[0][1:], *args[1:]]
+    return args
+
+
+def main(argv: list[str]) -> None:
+    args = normalize_slash(argv)
+    if not args or args[0] in {"-h", "--help", "help"}:
+        help_text()
+        return
+
+    if args[0] == "launch":
+        if len(args) < 2 or args[1] != "codex":
+            die("Usage: openrouter launch codex [Codex flags...]")
+        if interactive_config():
+            launch_codex(args[2:])
+        return
+
+    if args[0] == "model":
+        action = args[1] if len(args) > 1 else "config"
+        state = load_state()
+        if action == "add":
+            add_profile(state, args[2:])
+        elif action == "config":
+            change_model(state)
+        elif action == "list":
+            list_profiles()
+        else:
+            die("model action must be add, config, or list")
+        return
+
+    if args[0] == "api":
+        action = args[1] if len(args) > 1 else "set"
+        if action in {"set", "add", "config"}:
+            api_configure()
+        elif action == "status":
+            print(f"API key: {api_status()}")
+        elif action == "clear":
+            keychain_clear()
+            print(UI.paint("✓ API key deleted from macOS Keychain.", UI.green))
+        else:
+            die("api action must be set, status, or clear")
+        return
+
+    die("Unknown command; use `openrouter --help`")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+        raise SystemExit(130)
